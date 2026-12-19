@@ -34,8 +34,8 @@
 	url = https://github.com/antmicro/InpliTftpServer.git
 [submodule "lib/BigGustave"]
 	path = lib/BigGustave
-	url = https://github.com/antmicro/BigGustave.git
-	branch = renode-build
+	url = https://github.com/Elwimen/BigGustave.git
+	branch = nanovna-h4
 [submodule "lib/bc-csharp"]
 	path = lib/bc-csharp
 	url = https://github.com/antmicro/bc-csharp.git
