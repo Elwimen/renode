@@ -1,0 +1,8 @@
+:name: NanoVNA-H4 with USART1 on a host serial port
+:description: The H4 simulation with USART1 (PA9/PA10, the H4's UART header) as a pseudo-terminal.
+# The firmware uses it for the shell when its connection setting says serial.
+# Override the path: renode -e "$uartPty=@/tmp/ttyH4; i @uart.resc"
+i $ORIGIN/h4.resc
+$uartPty ?= "/tmp/ttyH4"
+emulation CreateUartPtyTerminal "uart" $uartPty true
+connector Connect usart1 uart

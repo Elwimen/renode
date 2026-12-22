@@ -1,0 +1,7 @@
+:name: NanoVNA-H4 with USB/IP
+:description: The H4 simulation with its USB device exported to the PC over USB/IP (port 3240).
+# On the PC: sudo modprobe vhci-hcd; usbip list -r 127.0.0.1; sudo usbip attach -r 127.0.0.1 -b 1-0
+# Without root: tools/renode/usbip_client.py list | shell "version"
+i $ORIGIN/h4.resc
+emulation CreateUSBIPServer 3240 "usb"
+host.usb Register sysbus.usb

@@ -1,0 +1,44 @@
+:name: NanoVNA-H4 (STM32F303CC)
+:description: Runs unmodified NanoVNA-H4 firmware.
+# The firmware exactly as built for the unit. Override: renode -e "$elf=@/path/to.elf; i @h4.resc"
+# Default: GrimoireVNA's build, with this Renode as its submodule third_party/renode.
+$elf ?= $ORIGIN/../../../../firmware/build/grimoire.elf
+mach create "h4"
+i $ORIGIN/../models/STM32F3_RCC.cs $ORIGIN/../models/STM32F3_Flash.cs $ORIGIN/../models/STM32F3_DMA.cs $ORIGIN/../models/STM32F3_SPI.cs $ORIGIN/../models/ST7796S.cs $ORIGIN/../models/H4_I2CDevices.cs $ORIGIN/../models/STM32F3_ADC12.cs $ORIGIN/../models/STM32F3_USB.cs $ORIGIN/../models/STM32F3_DAC.cs
+machine LoadPlatformDescription $ORIGIN/../platforms/stm32f303cc.repl
+# Core debug blocks touched only by start-up code: DBGMCU (freeze timers in debug), DWT.
+sysbus Tag <0xE0042000 0x10> "DBGMCU" 0x0
+sysbus Tag <0xE0001000 0x1000> "DWT" 0x0
+# Factory values in system memory (RM0316 / DS9118): unique ID, VREFINT_CAL (1.23 V at
+# VDDA = 3.3 V), TS_CAL1 / TS_CAL2, flash size in KB.
+sysbus WriteDoubleWord 0x1FFFF7AC 0x00470032
+sysbus WriteDoubleWord 0x1FFFF7B0 0x34365111
+sysbus WriteDoubleWord 0x1FFFF7B4 0x20303937
+sysbus WriteWord 0x1FFFF7BA 0x05F6
+sysbus WriteWord 0x1FFFF7B8 0x06F0
+sysbus WriteWord 0x1FFFF7C2 0x0530
+sysbus WriteWord 0x1FFFF7CC 0x0100
+# Shared SPI1 bus: chip selects are active low
+spi1.bus SetActiveLow 6
+spi1.bus SetActiveLow 11
+
+# SD card: a FAT32 image kept between runs (created by the run scripts if missing).
+# Override: renode -e "$sdImage=@/path/card.img; i @h4.resc"
+$sdImage ?= $ORIGIN/../out/sd.img
+machine SdCardFromFile $sdImage spi1.bus 11 0x10000000 true "sdcard"
+
+# Flash storage (calibration slots, saved results, settings): kept between runs, as on a unit.
+# Override: renode -e "$flashImage=@/path/storage.bin; i @h4.resc"
+$flashImage ?= $ORIGIN/../out/flash_storage.bin
+flashStorage ImagePath $flashImage
+
+macro reset
+"""
+    sysbus LoadELF $elf
+"""
+runMacro $reset
+# How the unit is held: 90 = portrait (GrimoireVNA), 0 = landscape (NanoVNA-D and most others).
+# Override: renode -e "$viewRotation=0; i @h4.resc"
+$viewRotation ?= 90
+spi1.bus.lcd ViewRotation $viewRotation
+adc2 TouchViewRotation $viewRotation
