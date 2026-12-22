@@ -34,10 +34,17 @@
 //    the endpoint's size, bulk IN packets reach the host one by one, as for a host that polls.
 //  * The built-in host, for checks without root: HostEnumerate (descriptors, address,
 //    configuration, CDC line coding and DTR), HostSerialWrite / HostSerialRead on the CDC data
-//    endpoints, HostStatus.
+//    endpoints, HostStatus. For a mass storage device (Bulk-Only Transport): HostStorageInquiry,
+//    HostStorageCapacity, HostStorageRead / HostStorageWrite (sectors to and from files),
+//    HostStorageWriteChanges (what differs between two card images: a file copied by the PC),
+//    HostStorageEject, HostStorageReadCut (a reset inside a read, then the reset recovery of the
+//    specification: Bulk-Only Reset, Clear Halt IN and OUT), HostStorageStatus.
+//  Data toggles are checked on every endpoint but 0, as by real hardware: a packet with the wrong
+//  one is acknowledged and dropped (HostStatus and HostStorageStatus count them).
 //
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text;
 using Antmicro.Renode.Core;
@@ -104,6 +111,7 @@ namespace Antmicro.Renode.Peripherals.USB
             attached = false;
             control = null;
             foreach(var q in outQueues.Values) { q.Clear(); }
+            HostForget();
             UpdateIrq();
         }
 
@@ -217,6 +225,9 @@ namespace Antmicro.Renode.Peripherals.USB
             {
                 attached = false;
                 control = null;
+                pendingControl.Clear();
+                HostForget();
+                quiet = 0;
             }
         }
 
@@ -227,6 +238,7 @@ namespace Antmicro.Renode.Peripherals.USB
             daddr = 0;
             control = null;
             foreach(var q in outQueues.Values) { q.Clear(); }
+            HostForget();
             istr |= 0x0400;
             UpdateIrq();
             this.Log(LogLevel.Info, "USB bus reset");
@@ -236,7 +248,13 @@ namespace Antmicro.Renode.Peripherals.USB
         private void Frame()
         {
             CheckAttach();
-            if(!attached || (cntr & 0x0008) != 0) { return; }   // detached or suspended
+            if(!attached)
+            {
+                // no SOF: after 3 ms of a quiet bus, the suspend event (unplugged, as the device sees it)
+                if(Powered && quiet < 3 && ++quiet == 3) { istr |= 0x0800; UpdateIrq(); }
+                return;
+            }
+            if((cntr & 0x0008) != 0) { return; }     // suspended by the firmware
             fnr = (fnr & ~0x7FFu) | ((fnr + 1) & 0x7FF) | 0xC000;
             istr |= 0x0200;
             UpdateIrq();
@@ -295,6 +313,18 @@ namespace Antmicro.Renode.Peripherals.USB
             var s = StatRx(ep);
             if(s == Stall) { stalled = true; return false; }
             if(s != Valid) { return false; }
+            if(address != 0)
+            {
+                var bit = 1 << address;
+                var mine = (hostOutToggles & bit) != 0;
+                hostOutToggles ^= bit;                         // acknowledged either way
+                if(mine != ((epr[ep] & 0x4000) != 0))
+                {
+                    toggleErrors++;
+                    this.Log(LogLevel.Warning, "OUT to EP{0}: wrong data toggle, dropped by the device", address);
+                    return true;
+                }
+            }
             var size = Math.Min(data.Length, RxSize(ep));
             var a = RxAddr(ep);
             for(var i = 0; i < size; i++) { pma.SetByte(a + i, data[i]); }
@@ -422,7 +452,13 @@ namespace Antmicro.Renode.Peripherals.USB
             {
                 USBCore.SelectedConfiguration = c.Value == 0 ? null : configuration;
                 configured = c.Value != 0;
+                hostInToggles = hostOutToggles = 0;
                 this.Log(LogLevel.Info, "USB configuration {0} selected", c.Value);
+            }
+            if(c.RequestType == 0x02 && c.Request == 1 && c.Value == 0)   // Clear Halt: DATA0 next
+            {
+                var address = c.Setup[4];
+                if((address & 0x80) != 0) { hostInToggles &= ~(1 << (address & 0xF)); } else { hostOutToggles &= ~(1 << (address & 0xF)); }
             }
         }
 
@@ -489,9 +525,19 @@ namespace Antmicro.Renode.Peripherals.USB
 
         private bool TryIn(int num)
         {
-            if(!configured) { return false; }
+            if(!configured || (num == storageIn && storagePaused)) { return false; }
+            var n = EndpointFor(num);
+            var toggle = n >= 0 && (epr[n] & 0x0040) != 0;
             var p = TakeIn(num, out var stalled);
             if(p == null) { return false; }
+            if(toggle != ((hostInToggles & (1 << num)) != 0))
+            {
+                toggleErrors++;
+                this.Log(LogLevel.Warning, "IN from EP{0}: wrong data toggle, dropped by the host as a packet it already has", num);
+                return true;
+            }
+            hostInToggles ^= 1 << num;
+            if(num == storageIn) { StorageIn(p); }
             if(renodeIn.TryGetValue(num, out var ep)) { ep.EnqueuePacket(p); }
             if(num == hostSerialIn) { foreach(var b in p) { hostSerialText.Append((char)b); } }
             return true;
@@ -515,6 +561,7 @@ namespace Antmicro.Renode.Peripherals.USB
         public void HostEnumerate()
         {
             hostLog.Clear();
+            hostSerialIn = hostSerialOut = storageIn = storageOut = -1;
             StartControl(Setup(0x80, 6, 0x0100, 0, 18), null, r => HostNote("device descriptor", r));
             StartControl(Setup(0x00, 5, 7, 0, 0), null, r => HostNote("set address", r));
             StartControl(Setup(0x80, 6, 0x0200, 0, 9), null, r => HostNote("configuration (head)", r));
@@ -526,6 +573,12 @@ namespace Antmicro.Renode.Peripherals.USB
                 StartControl(Setup(0x00, 9, 1, 0, 0), null, r2 =>
                 {
                     HostNote("set configuration", r2);
+                    if(storageIn >= 0)
+                    {
+                        StartControl(Setup(0xA1, 0xFE, 0, 0, 1), null, r3 => HostNote("get max LUN", r3));
+                        StorageNext();
+                        return;
+                    }
                     var line = new byte[] { 0x00, 0xC2, 0x01, 0x00, 0, 0, 8 };
                     StartControl(Setup(0x21, 0x20, 0, (ushort)hostSerialInterface, 7), line, r3 => HostNote("set line coding", r3));
                     StartControl(Setup(0x21, 0x22, 3, (ushort)hostSerialInterface, 0), null, r4 => HostNote("set control line state", r4));
@@ -567,9 +620,203 @@ namespace Antmicro.Renode.Peripherals.USB
                     var a = d[i + 2];
                     if((a & 0x80) != 0) { hostSerialIn = a & 0xF; } else { hostSerialOut = a & 0xF; }
                 }
+                if(d[i + 1] == 5 && cls == 0x08)
+                {
+                    var a = d[i + 2];
+                    if((a & 0x80) != 0) { storageIn = a & 0xF; } else { storageOut = a & 0xF; }
+                }
                 i += d[i];
             }
         }
+
+        // the cable or the bus state is new: nothing is configured, no transfer is under way
+        private void HostForget()
+        {
+            configured = false;
+            hostInToggles = hostOutToggles = 0;
+            storageQueue.Clear();
+            storage = null;
+            storagePaused = false;
+        }
+
+        // ---- built-in host: mass storage ---------------------------------------------------------
+        private class StorageCommand
+        {
+            public string Name;
+            public byte[] Cb;
+            public byte[] Out;                       // data to the device, or null
+            public int Want;                         // bytes asked from the device
+            public Action<List<byte>> Done;          // the data, when the command passed
+            public int CutAfter = -1;                // reset after this many IN packets
+            public int CutDelay;                     // ... and this many microseconds
+            public uint Tag;
+            public List<byte> In = new List<byte>();
+            public bool DataOver;
+            public int Packets;
+        }
+
+        public void HostStorageInquiry() => Storage(new StorageCommand { Name = "inquiry", Cb = new byte[] { 0x12, 0, 0, 0, 36, 0 }, Want = 36,
+            Done = d => StorageNote("\"" + Encoding.ASCII.GetString(d.ToArray(), 8, 24).TrimEnd() + "\"") });
+
+        public void HostStorageReady() => Storage(new StorageCommand { Name = "ready", Cb = new byte[6] });
+
+        public void HostStorageCapacity() => Storage(new StorageCommand { Name = "capacity", Cb = new byte[] { 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, Want = 8,
+            Done = d => StorageNote($"{((uint)d[0] << 24 | (uint)d[1] << 16 | (uint)d[2] << 8 | d[3]) + 1} sectors") });
+
+        public void HostStorageEject() => Storage(new StorageCommand { Name = "eject", Cb = new byte[] { 0x1B, 0, 0, 0, 2, 0 } });
+
+        // count sectors from lba on, compared with the same place of an image file
+        public void HostStorageCompare(uint lba, int count, string image)
+        {
+            StorageReadParts(lba, count, (at, d) =>
+            {
+                using(var f = File.OpenRead(image))
+                {
+                    var want = new byte[d.Count];
+                    f.Seek(at * 512L, SeekOrigin.Begin);
+                    var got = 0; int n;
+                    while(got < want.Length && (n = f.Read(want, got, want.Length - got)) > 0) { got += n; }
+                    if(!want.SequenceEqual(d)) { storageDiffer++; StorageNote($"sectors from {at} differ"); }
+                }
+            });
+        }
+
+        public void HostStorageWrite(uint lba, string path) => StorageWriteParts(lba, File.ReadAllBytes(path));
+
+        // A PC changes files on the card: the sectors that differ between two images of it. Then they
+        // are read back and compared.
+        public string HostStorageWriteChanges(string before, string after)
+        {
+            const int Part = 16;
+            var changed = new List<uint>();
+            using(var a = File.OpenRead(before)) using(var b = File.OpenRead(after))
+            {
+                var x = new byte[Part * 512]; var y = new byte[Part * 512];
+                for(uint lba = 0; ; lba += Part)
+                {
+                    var n = b.Read(y, 0, y.Length);
+                    if(n <= 0) { break; }
+                    a.Read(x, 0, x.Length);
+                    if(!x.SequenceEqual(y)) { StorageWriteParts(lba, y.Take(n).ToArray()); changed.Add(lba); }
+                }
+            }
+            foreach(var lba in changed) { HostStorageCompare(lba, Part, after); }
+            return $"{changed.Count} parts of {Part} sectors";
+        }
+
+        // READ (10) of count sectors, cut by the host after `packets` IN packets; then, `microseconds`
+        // later (0: at once), the reset recovery. After 8 packets the device reads the next sector from
+        // its card: a short delay puts the reset inside that.
+        public void HostStorageReadCut(uint lba, int count, int packets, int microseconds = 0) =>
+            Storage(new StorageCommand { Name = "read (cut)", Cb = Rw(0x28, lba, count), Want = count * 512, CutAfter = packets, CutDelay = microseconds });
+
+        // A reset at a chosen place in the firmware: call HostStorageResetHere from a CPU hook there; the
+        // calls count down from what HostStorageResetAfter set, and the last one resets
+        public void HostStorageResetAfter(int calls) { resetCalls = calls; }
+        public void HostStorageResetHere() { if(resetCalls > 0 && storage != null && --resetCalls == 0) { StorageReset(0); } }
+
+        public string HostStorageStatus => $"{storagePassed} passed, {storageFailed} failed, {storageResets} resets, {storageDiffer} differ, " +
+            $"{toggleErrors} toggle errors{(storage != null ? ", waiting in " + storage.Name : "")}{(storageLog.Count > 0 ? ": " + string.Join("; ", storageLog) : "")}";
+
+        public void HostStorageClear() { storageLog.Clear(); storagePassed = storageFailed = storageResets = storageDiffer = toggleErrors = 0; }
+
+        private static byte[] Rw(byte op, uint lba, int count) =>
+            new byte[] { op, 0, (byte)(lba >> 24), (byte)(lba >> 16), (byte)(lba >> 8), (byte)lba, 0, (byte)(count >> 8), (byte)count, 0 };
+
+        private void StorageReadParts(uint lba, int count, Action<uint, List<byte>> done)
+        {
+            for(var i = 0; i < count; i += 64)
+            {
+                var n = Math.Min(64, count - i); var at = lba + (uint)i;
+                Storage(new StorageCommand { Name = "read", Cb = Rw(0x28, at, n), Want = n * 512, Done = d => done(at, d) });
+            }
+        }
+
+        private void StorageWriteParts(uint lba, byte[] data)
+        {
+            Array.Resize(ref data, (data.Length + 511) / 512 * 512);
+            for(var i = 0; i < data.Length; i += 64 * 512)
+            {
+                var part = data.Skip(i).Take(64 * 512).ToArray();
+                Storage(new StorageCommand { Name = "write", Cb = Rw(0x2A, lba + (uint)(i / 512), part.Length / 512), Out = part });
+            }
+        }
+
+        private void Storage(StorageCommand c)
+        {
+            storageQueue.Enqueue(c);
+            StorageNext();
+        }
+
+        private void StorageNext()
+        {
+            if(storage != null || storagePaused || !configured || storageOut < 0 || storageQueue.Count == 0) { return; }
+            var c = storage = storageQueue.Dequeue();
+            c.Tag = ++storageTag;
+            var length = c.Out != null ? c.Out.Length : c.Want;
+            var cbw = new byte[31];
+            BitConverter.GetBytes(0x43425355u).CopyTo(cbw, 0);
+            BitConverter.GetBytes(c.Tag).CopyTo(cbw, 4);
+            BitConverter.GetBytes(length).CopyTo(cbw, 8);
+            cbw[12] = (byte)(c.Want > 0 ? 0x80 : 0);
+            cbw[14] = (byte)c.Cb.Length;
+            c.Cb.CopyTo(cbw, 15);
+            c.DataOver = c.Want == 0;
+            QueueOut(storageOut, cbw, 64);
+            if(c.Out != null) { QueueOut(storageOut, c.Out, 64); }
+            Pump();
+        }
+
+        private void StorageIn(byte[] p)
+        {
+            var c = storage;
+            if(c == null) { storageFailed++; StorageNote($"{p.Length} bytes nobody asked for"); return; }
+            c.Packets++;
+            if(!c.DataOver)
+            {
+                c.In.AddRange(p);
+                c.DataOver = p.Length < 64 || c.In.Count >= c.Want;
+                if(c.Packets == c.CutAfter) { StorageReset(c.CutDelay); }
+                return;
+            }
+            storage = null;
+            if(p.Length != 13 || BitConverter.ToUInt32(p, 0) != 0x53425355u || BitConverter.ToUInt32(p, 4) != c.Tag)
+            {
+                storageFailed++;
+                StorageNote($"{c.Name}: not its CSW ({p.Length} bytes)");
+            }
+            else if(p[12] != 0) { storageFailed++; StorageNote($"{c.Name}: failed ({p[12]})"); }
+            else { storagePassed++; c.Done?.Invoke(c.In); }
+            StorageNext();
+        }
+
+        // Bulk-Only Transport 5.3.4: Bulk-Only Mass Storage Reset, Clear Halt IN, Clear Halt OUT
+        private void StorageReset(int microseconds)
+        {
+            storage = null;
+            storagePaused = true;                    // the host takes nothing more of that command
+            outQueues[storageOut].Clear();
+            if(microseconds > 0) { machine.ScheduleAction(TimeInterval.FromMicroseconds((ulong)microseconds), _ => StorageResetNow()); }
+            else { StorageResetNow(); }
+        }
+
+        private void StorageResetNow()
+        {
+            StartControl(Setup(0x21, 0xFF, 0, 0, 0), null, r =>
+            {
+                if(r == null) { StorageNote("reset: STALL"); }
+                StartControl(Setup(0x02, 1, 0, (ushort)(0x80 | storageIn), 0), null, r2 =>
+                    StartControl(Setup(0x02, 1, 0, (ushort)storageOut, 0), null, r3 =>
+                    {
+                        if(r2 == null || r3 == null) { StorageNote("clear halt: STALL"); }
+                        storageResets++;
+                        storagePaused = false;
+                        StorageNext();
+                    }));
+            });
+        }
+
+        private void StorageNote(string s) { if(storageLog.Count < 12) { storageLog.Add(s); } }
 
         private void HostNote(string what, byte[] r)
         {
@@ -589,6 +836,7 @@ namespace Antmicro.Renode.Peripherals.USB
         private readonly uint[] epr = new uint[8];
         private uint cntr, istr, fnr, daddr, btable;
         private bool attached, pumping, configured;
+        private int quiet = 3;
         private ControlTransfer control;
         private USBConfiguration configuration;
         private byte[] configurationBytes;
@@ -597,6 +845,14 @@ namespace Antmicro.Renode.Peripherals.USB
         private readonly Dictionary<int, USBEndpoint> renodeIn = new Dictionary<int, USBEndpoint>();
         private readonly List<string> hostLog = new List<string>();
         private readonly StringBuilder hostSerialText = new StringBuilder();
+        private readonly Queue<StorageCommand> storageQueue = new Queue<StorageCommand>();
+        private readonly List<string> storageLog = new List<string>();
+        private StorageCommand storage;
+        private uint storageTag = 0x4000;
+        private bool storagePaused;
+        private int resetCalls;
+        private int storageIn = -1, storageOut = -1, storagePassed, storageFailed, storageResets, storageDiffer;
+        private int hostInToggles, hostOutToggles, toggleErrors;
         private int hostSerialIn = -1, hostSerialOut = -1, hostSerialInterface = 0;
     }
 }

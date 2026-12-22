@@ -67,6 +67,10 @@ In the Renode monitor:
 | `i2c1.codec Between "lpf 30e6 5"` | a two-port from port to port: `none`, `coax`, `atten dB`, `lpf fc order`, `hpf fc order`, `bpf f0 bw order` (Butterworth LC ladders); `BetweenLoss dB` adds a matched pad; `BetweenDb hz` prints its S21 and S11 |
 | `i2c1.codec Status` | codec frame rate and the mixing products it delivers |
 | `usb HostEnumerate`, `usb HostSerialWrite "info\r"`, `usb HostSerialRead` | the built-in USB host: enumerate, then use the serial shell |
+| `usb HostStorageInquiry` / `Capacity` / `Ready` / `Eject`, `usb HostStorageStatus` | the same host with the unit as a USB drive (after `HostEnumerate`): commands are queued and run in virtual time; the status counts what passed, failed, differed, and wrong data toggles |
+| `usb HostStorageCompare lba n @card.img`, `usb HostStorageWrite lba @file`, `usb HostStorageWriteChanges @before.img @after.img` | read sectors and compare them with an image; write; write what differs between two images of the card (a file copied by a PC), then read it back |
+| `usb HostStorageReadCut lba n packets [us]`, `usb HostStorageResetAfter n` with `HostStorageResetHere` from a CPU hook | a reset inside a read, then the reset recovery |
+| `usb HostConnected false` | unplugged: after 3 ms the device sees a suspend |
 | `dac BacklightPercent`, `adc2 TriggerRateHz` | the backlight level; how often TIM3 triggers the touch ADC |
 | `i2c1.si5351 Frequencies` | the PLLs and outputs as set in the clock chip's registers |
 | `spi1.bus.lcd Tracing true`, `spi1.bus.lcd TakeTrace` | record every LCD memory write (window, pixels); `TraceDirectory @dir` also saves each write's bytes |
@@ -100,8 +104,8 @@ The touch panel reads, at the screen's calibration corners, what the firmware's 
 calibration expects, so a pixel in a screenshot is where `adc2 TouchPixel` presses.
 USART1 on a host pseudo-terminal: `scripts/uart.resc`.
 
-Not checked yet: USB drive mode from the host side (the USB model handles any configuration the
-firmware presents, and USB/IP gives it to the PC; the built-in host only speaks CDC so far).
+USB drive mode is checked with the built-in host (CDC and mass storage). Giving it to a PC over USB/IP
+is not checked yet.
 
 ## USB on the PC
 
