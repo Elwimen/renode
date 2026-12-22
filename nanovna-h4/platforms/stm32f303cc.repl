@@ -11,7 +11,7 @@ nvic: IRQControllers.NVIC @ sysbus 0xE000E000
 
 // Flash, 256 KB. Booting from main flash, the chip also maps it at address 0.
 // The code part (parts A, B and C, written by the image, T136) is plain memory loaded from the ELF:
-// the firmware only reads and executes it. The flash above part C (memmap.h: the font area and the
+// the firmware only reads and executes it. The flash above part B (memmap.h: the font area and the
 // settings from 0x08035800, 42 KB, data only) is the flash array model, which takes writes only as
 // the flash interface allows and keeps them in a file.
 flash: Memory.MappedMemory @ { sysbus 0x08000000; sysbus 0x00000000 }
