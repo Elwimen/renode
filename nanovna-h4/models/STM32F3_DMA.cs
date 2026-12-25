@@ -26,7 +26,7 @@ namespace Antmicro.Renode.Peripherals.DMA
     {
         public STM32F3_DMA(IMachine machine, int numberOfChannels = 7)
         {
-            sysbus = machine.GetSystemBus(this);
+            sysbus = machine.SystemBus;
             channels = new Channel[numberOfChannels];
             var conns = new Dictionary<int, IGPIO>();
             for(var i = 0; i < numberOfChannels; i++)

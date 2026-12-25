@@ -20,12 +20,14 @@ which carries fixes to Renode itself, found with this firmware:
 
 | Fix | What was wrong |
 |---|---|
-| NVIC: ICSR.RETTOBASE | Always read 0. ChibiOS reads it on interrupt exit to switch threads, so a thread woken by an interrupt never ran again. |
-| STM32F7_I2C: TXE | Read 0 while TXIS asked for the next byte. Drivers that poll TXE (as NanoVNA-D's does) hung on the first transfer. |
-| STM32_GPIOPort: input levels | A write to ODR set every pin, inputs too. The firmware writes ODR = FFFFh at start-up, so every button read as pressed. |
+| STM32_GPIOPort: pull resistors | An input nothing drives read 0, also with its pull-up on. |
 | USBEndpoint.EnqueuePacket | Added, for transaction-level USB device models. |
 
-Build it once, at the top of this repository (needs the .NET 8 SDK, CMake and a C compiler):
+Three more were needed at Renode 1.16.1 and are in Renode itself since: NVIC ICSR.RETTOBASE (always
+read 0), STM32F7_I2C TXE (read 0 while TXIS asked for a byte), STM32_GPIOPort (an ODR write set
+input pins too).
+
+Build it once, at the top of this repository (needs the .NET 10 SDK, CMake and a C compiler):
 
 ```
 git submodule update --init --recursive

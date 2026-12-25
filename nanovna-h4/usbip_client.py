@@ -66,7 +66,8 @@ class Device:
     def submit(self, ep, direction_in, length, setup=b'\0' * 8, data=b''):
         self.seq += 1
         hdr = struct.pack('>IIIII', 1, self.seq, self.devid, 1 if direction_in else 0, ep)
-        hdr += struct.pack('>IIIII', 0, length if direction_in else len(data), 0, 0, 0) + setup
+        # transfer flags: URB_DIR_IN, as Linux sends it (Renode takes the direction from here)
+        hdr += struct.pack('>IIIII', 0x200 if direction_in else 0, length if direction_in else len(data), 0, 0, 0) + setup
         self.s.sendall(hdr + (b'' if direction_in else data))
         r = recv_exact(self.s, 48)
         cmd, seq, devid, direction, rep_ep, status, actual = struct.unpack('>IIIIIiI', r[:28])

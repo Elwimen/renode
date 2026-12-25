@@ -91,7 +91,8 @@ namespace Antmicro.Renode.Peripherals.USB
             sysbus = machine.SystemBus;
             lp = new GPIO(); hp = new GPIO();
             Connections = new Dictionary<int, IGPIO> { { 0, lp }, { 1, hp } };
-            USBCore = new USBDeviceCore(this, customSetupPacketHandler: HandleHostSetup);
+            USBCore = new USBDeviceCore(this);
+            controlPipe = new ControlPipe(this);
             sof = machine.ObtainManagedThread(Frame, 1000);
             sof.Start();
             Reset();
@@ -99,7 +100,10 @@ namespace Antmicro.Renode.Peripherals.USB
 
         public long Size => 0x400;
         public IReadOnlyDictionary<int, IGPIO> Connections { get; }
+        // Holds the configuration the host selected, for its endpoints; control requests go to the firmware
         public USBDeviceCore USBCore { get; }
+        public byte Address => (byte)(daddr & 0x7F);
+        public IUSBConnection ConnectUSB() => new Connection(this);
 
         // Is a host (cable and PC) on the other end?
         public bool HostConnected { get; set; } = true;
@@ -498,7 +502,7 @@ namespace Antmicro.Renode.Peripherals.USB
                         var q = new Queue<byte[]>();
                         outQueues[num] = q;
                         var max = mps;
-                        ep.DataWritten += data => machine.LocalTimeSource.ExecuteInNearestSyncedState(_ => { QueueOut(num, data, max); Pump(); });
+                        ep.DeviceGotWriteFromHost += data => machine.LocalTimeSource.ExecuteInNearestSyncedState(_ => { QueueOut(num, data, max); Pump(); });
                     }
                 }
                 i += len;
@@ -544,7 +548,7 @@ namespace Antmicro.Renode.Peripherals.USB
         }
 
         // ---- USB/IP: control requests from the PC ----------------------------------------------
-        private void HandleHostSetup(SetupPacket packet, byte[] additionalData, Action<byte[]> resultCallback)
+        private void HandleHostSetup(SetupPacket packet, byte[] additionalData, Action<byte[]> done)
         {
             var setup = new byte[8];
             setup[0] = (byte)(((byte)packet.Direction << 7) | ((byte)packet.Type << 5) | (byte)packet.Recipient);
@@ -552,7 +556,101 @@ namespace Antmicro.Renode.Peripherals.USB
             setup[2] = (byte)packet.Value; setup[3] = (byte)(packet.Value >> 8);
             setup[4] = (byte)packet.Index; setup[5] = (byte)(packet.Index >> 8);
             setup[6] = (byte)packet.Count; setup[7] = (byte)(packet.Count >> 8);
-            machine.LocalTimeSource.ExecuteInNearestSyncedState(_ => StartControl(setup, additionalData, r => resultCallback(r ?? new byte[0])));
+            machine.LocalTimeSource.ExecuteInNearestSyncedState(_ => StartControl(setup, additionalData, done));
+        }
+
+        private class Connection : IUSBConnection
+        {
+            public Connection(STM32F3_USB parent) { this.parent = parent; }
+            public IUSBPipeSetup ConnectEndpointSetup(byte endpoint) => endpoint == 0 ? parent.controlPipe : null;
+            public IUSBPipeRead ConnectEndpointRead(byte endpoint) =>
+                endpoint == 0 ? parent.controlPipe : parent.USBCore.GetEndpoint(endpoint, Direction.DeviceToHost);
+            public IUSBPipeWrite ConnectEndpointWrite(byte endpoint) =>
+                endpoint == 0 ? parent.controlPipe : parent.USBCore.GetEndpoint(endpoint, Direction.HostToDevice);
+            public void Dispose() { }
+            private readonly STM32F3_USB parent;
+        }
+
+        // EP0 as Renode's USB hosts see it. They go packet by packet; the request runs as a whole in
+        // StepControl, its status stage too, so here the host's packets wait (NAK) for the end of it.
+        private class ControlPipe : IUSBPipeSetup
+        {
+            public ControlPipe(STM32F3_USB parent) { this.parent = parent; }
+
+            public event Action NewPacket;
+            public event Action SpaceAvailable;
+
+            public void SetupPacketWriteRaw(SetupPacket packet)
+            {
+                lock(sync)
+                {
+                    request++;
+                    setup = packet;
+                    outData.Clear();
+                    toHost.Clear();
+                    state = State.Running;
+                    if(packet.Direction == Direction.HostToDevice && packet.Count > 0) { state = State.OutData; return; }
+                }
+                Start(null);
+            }
+
+            public RequestResult TryWritePacketRaw(byte[] data)
+            {
+                byte[] all;
+                lock(sync)
+                {
+                    if(state != State.OutData) { return Result(); }      // the status stage of an IN request
+                    outData.AddRange(data);
+                    if(outData.Count < setup.Count && data.Length >= parent.Ep0Size) { return RequestResult.Ack; }
+                    state = State.Running;
+                    all = outData.ToArray();
+                }
+                Start(all);
+                return RequestResult.Ack;
+            }
+
+            public RequestResult TryReadPacketRaw(out byte[] data)
+            {
+                lock(sync)
+                {
+                    data = null;
+                    var result = Result();
+                    if(result == RequestResult.Ack) { data = toHost.Count > 0 ? toHost.Dequeue() : new byte[0]; }
+                    return result;
+                }
+            }
+
+            private RequestResult Result() =>
+                state == State.Done ? RequestResult.Ack : state == State.Stalled ? RequestResult.Stall : RequestResult.Nak;
+
+            private void Start(byte[] data)
+            {
+                var mine = request;
+                parent.HandleHostSetup(setup, data, r =>
+                {
+                    lock(sync)
+                    {
+                        if(mine != request) { return; }                   // the host has begun another one
+                        for(var at = 0; r != null && at < r.Length; at += parent.Ep0Size)
+                        {
+                            toHost.Enqueue(r.Skip(at).Take(parent.Ep0Size).ToArray());
+                        }
+                        state = r == null ? State.Stalled : State.Done;
+                    }
+                    NewPacket?.Invoke();
+                    SpaceAvailable?.Invoke();
+                });
+            }
+
+            private enum State { Idle, OutData, Running, Done, Stalled }
+
+            private readonly STM32F3_USB parent;
+            private readonly object sync = new object();
+            private readonly List<byte> outData = new List<byte>();
+            private readonly Queue<byte[]> toHost = new Queue<byte[]>();
+            private SetupPacket setup;
+            private State state;
+            private int request;
         }
 
         // ---- built-in host -----------------------------------------------------------------------
@@ -833,6 +931,7 @@ namespace Antmicro.Renode.Peripherals.USB
         private readonly IBusController sysbus;
         private readonly GPIO lp, hp;
         private readonly IManagedThread sof;
+        private readonly ControlPipe controlPipe;
         private readonly uint[] epr = new uint[8];
         private uint cntr, istr, fnr, daddr, btable;
         private bool attached, pumping, configured;
